@@ -1,0 +1,134 @@
+/// Forwarding: sends a stored webhook to each destination, retrying a failed attempt a fixed
+/// number of times with a fixed delay, and records the outcome.
+namespace relay
+
+/// Attempts per destination: the first try plus three retries.
+pub const MAX_ATTEMPTS: u32 = 4
+/// Wait between attempts to one destination.
+pub const RETRY_DELAY_MS: i64 = 500
+/// Limit for one attempt, from connecting to reading the whole response.
+pub const ATTEMPT_TIMEOUT_MS: u64 = 5_000
+/// The most response body the relay reads from a destination; it only needs the status.
+const MAX_RESPONSE_BYTES: u64 = 64 * 1024
+
+/// A received webhook waiting to be forwarded.
+@derive(Eq, Show)
+pub struct Job {
+    pub id: str,
+    pub path: str,
+    /// Headers to pass on, already stripped of hop-by-hop headers.
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+}
+
+/// The result of one attempt.
+@derive(Eq, Show)
+pub enum Attempt {
+    Delivered { status: u16 },
+    /// Worth trying again: no response, a timeout, `408`, `425`, `429` or a `5xx`.
+    Retry { status: u16, error: str },
+    /// Not worth trying again, such as a `4xx` the destination will keep answering.
+    GiveUp { status: u16, error: str },
+}
+
+/// Builds the request for one attempt. A received header that is not valid to send (for
+/// example one with a control byte in its value) is left out.
+pub fn build_request(dest: str, job: Job) -> http.ClientRequest fails { http.InvalidHeader } {
+    let req: http.ClientRequest = http.ClientRequest.post(dest)
+        .with_bytes_body(job.body.clone())
+        .with_timeout(http.ClientTimeout {
+            connect_ms: ATTEMPT_TIMEOUT_MS,
+            headers_ms: ATTEMPT_TIMEOUT_MS,
+            total_ms: ATTEMPT_TIMEOUT_MS,
+            idle_ms: ATTEMPT_TIMEOUT_MS,
+        })
+        .with_max_response_bytes(MAX_RESPONSE_BYTES)
+    for h in job.headers {
+        if http.is_valid_header(h.name, h.value) {
+            req.headers.append(h.name, h.value)?
+        }
+    }
+    req.headers.set("X-Webhook-Relay-Id", job.id)?
+    req.headers.set("X-Webhook-Relay-Path", job.path)?
+    req
+}
+
+/// Sends one attempt and classifies the outcome.
+pub fn attempt_once(dest: str, job: Job) -> Attempt needs { http.Client } {
+    let req: http.ClientRequest = build_request(dest, job) catch {
+        err => return .GiveUp { status: 0, error: "could not build the request: ${std.text.show(err)}" },
+    }
+    let resp: http.ClientResponse = http.Client.execute(req) catch {
+        err => return .Retry { status: 0, error: err.describe() },
+    }
+    if resp.is_ok() {
+        return .Delivered { status: resp.status }
+    }
+    let error: str = "destination answered ${resp.status}"
+    if http.is_retryable_status(resp.status) || (resp.status >= 500 && resp.status <= 599) {
+        .Retry { status: resp.status, error }
+    } else {
+        .GiveUp { status: resp.status, error }
+    }
+}
+
+/// Forwards `job` to `dest`, retrying up to `MAX_ATTEMPTS` attempts in all with
+/// `RETRY_DELAY_MS` between them. `finished_at` is filled in from the clock.
+pub fn forward(dest: str, job: Job) -> Delivery needs { http.Client, std.sys.Clock } {
+    let attempt: u32 = 1
+    loop {
+        let (done, ok, status, error): (bool, bool, u16, str) = match attempt_once(dest, job) {
+            .Delivered { status } => (true, true, status, ""),
+            .GiveUp { status, error } => (true, false, status, error),
+            .Retry { status, error } => (attempt >= MAX_ATTEMPTS, false, status, error),
+        }
+        if done {
+            break Delivery {
+                webhook_id: job.id.clone(),
+                destination: dest.clone(),
+                ok,
+                status,
+                attempts: attempt,
+                error,
+                finished_at: timestamp(std.time.wall_ns()),
+            }
+        }
+        std.time.sleep(std.time.millis(RETRY_DELAY_MS))
+        attempt += 1
+    }
+}
+
+/// One line for the log about a finished delivery.
+pub fn describe_delivery(d: Delivery) -> str {
+    let tries: str = if d.attempts == 1 { "1 attempt" } else { "${d.attempts} attempts" }
+    if d.ok {
+        "forwarded ${d.webhook_id} -> ${d.destination}: ok ${d.status} after $tries"
+    } else {
+        "forwarded ${d.webhook_id} -> ${d.destination}: FAILED after $tries (${d.error})"
+    }
+}
+
+/// Forwards `job` to every destination in order, printing and storing each outcome.
+/// Returns the deliveries in destination order.
+pub fn deliver(dir: str, destinations: [str], job: Job) -> Vec<Delivery>
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    let out: Vec<Delivery> = []
+    for dest in destinations {
+        let d: Delivery = forward(dest, job)
+        say(describe_delivery(d))
+        save_delivery(dir, d) catch {
+            err => say("error: could not store delivery for ${d.webhook_id}: ${std.text.show(err)}"),
+        }
+        out.push(d)
+    }
+    out
+}
+
+/// Prints one line to standard output, ignoring a closed pipe.
+pub fn say(line: str) needs { std.sys.Stdio } {
+    let text: std.bytes.Bytes = std.bytes.Bytes.with_capacity(line.len() + 1)
+    text.push_str(line)
+    text.push_byte('\n')
+    std.sys.Stdio.write_out(text.view_of()) ?? ()
+}

@@ -1,0 +1,99 @@
+namespace relay
+
+fn job_of(body: str) -> Job {
+    Job {
+        id: "wh_1_1",
+        path: "/stripe",
+        headers: [
+            Header { name: "Content-Type", value: "application/json" },
+            Header { name: "X-Hub-Signature-256", value: "sha256=f00" },
+        ],
+        body: std.bytes.of_str(body),
+    }
+}
+
+test "a destination that answers 2xx gets one attempt carrying the webhook" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/ok", 204, "")
+        let d: Delivery = forward("https://dest.test/ok", job_of("{\"a\":1}"))
+        assert d.ok && d.status == 204 && d.attempts == 1 && d.error == ""
+        assert d.webhook_id == "wh_1_1" && d.destination == "https://dest.test/ok"
+        assert std.sys.Clock.Test.reading() == 0
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].method == .Post
+        assert reqs[0].url == "https://dest.test/ok"
+        assert reqs[0].headers.get("Content-Type") == .Some("application/json")
+        assert reqs[0].headers.get("X-Hub-Signature-256") == .Some("sha256=f00")
+        assert reqs[0].headers.get("X-Webhook-Relay-Id") == .Some("wh_1_1")
+        assert reqs[0].headers.get("X-Webhook-Relay-Path") == .Some("/stripe")
+        assert reqs[0].body is .Bytes { data } && data == std.bytes.of_str("{\"a\":1}")
+    }
+}
+
+test "a header that is not valid to send is left out and the rest still go" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/ok", 200, "")
+        let job: Job = job_of("{}")
+        job.headers.push(Header { name: "X-Bad", value: "a\u{1}b" })
+        job.headers.push(Header { name: "X-Good", value: "yes" })
+        let d: Delivery = forward("https://dest.test/ok", job)
+        assert d.ok
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs[0].headers.get("X-Bad") is .None
+        assert reqs[0].headers.get("X-Good") == .Some("yes")
+    }
+}
+
+test "a destination that keeps failing gets four attempts, 500 ms apart" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/down", 503, "")
+        let d: Delivery = forward("https://dest.test/down", job_of("{}"))
+        assert !d.ok
+        assert d.status == 503
+        assert d.attempts == MAX_ATTEMPTS
+        assert d.error == "destination answered 503"
+        assert http.ClientStubCtrl.request_count() == 4
+        // Three waits between four attempts.
+        assert std.sys.Clock.Test.reading() == 3 * 500_000_000
+    }
+}
+
+test "a connection failure is retried" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_error(.Post, .Exact { path: "/gone" }, .Connect { detail: "connection refused" })
+        let d: Delivery = forward("https://dest.test/gone", job_of("{}"))
+        assert !d.ok && d.status == 0 && d.attempts == 4
+        assert d.error.contains("connection refused")
+    }
+}
+
+test "a 4xx other than 408, 425 and 429 is not retried" {
+    provide { std.sys.Clock.Test, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/missing", 404, "")
+        http.ClientStubCtrl.on_post("/slow-down", 429, "")
+        let gone: Delivery = forward("https://dest.test/missing", job_of("{}"))
+        assert !gone.ok && gone.status == 404 && gone.attempts == 1
+        assert std.sys.Clock.Test.reading() == 0
+        let limited: Delivery = forward("https://dest.test/slow-down", job_of("{}"))
+        assert !limited.ok && limited.status == 429 && limited.attempts == 4
+    }
+}
+
+test "deliver forwards to every destination, then prints and stores each outcome" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("data")?
+        http.ClientStubCtrl.on_post("/a", 200, "")
+        http.ClientStubCtrl.on_post("/b", 400, "")
+        let ds: Vec<Delivery> = deliver("data", ["https://one.test/a", "https://two.test/b"], job_of("{}"))
+        assert ds.len() == 2
+        assert ds[0].ok && !ds[1].ok
+        let stored: Vec<Delivery> = load_deliveries("data")?
+        assert stored.len() == 2
+        assert stored[0].destination == "https://one.test/a" && stored[1].status == 400
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("forwarded wh_1_1 -> https://one.test/a: ok 200 after 1 attempt\n")
+        assert out.contains("forwarded wh_1_1 -> https://two.test/b: FAILED after 1 attempt (destination answered 400)\n")
+    }
+}
