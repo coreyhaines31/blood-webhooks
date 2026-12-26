@@ -1,0 +1,5 @@
+.blood/
+/build/
+/relay-data/
+__pycache__/
+*.o

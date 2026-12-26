@@ -1,0 +1,10 @@
+namespace relay
+
+test "destination URLs need a scheme and a host" {
+    assert check_destination("http://127.0.0.1:9000/in") is .None
+    assert check_destination("https://hooks.example.test") is .None
+    assert check_destination("ftp://x.test") is .Some(_)
+    assert check_destination("127.0.0.1:9000") is .Some(_)
+    assert check_destination("http://") is .Some(_)
+    assert check_destination("https:///path") is .Some(_)
+}

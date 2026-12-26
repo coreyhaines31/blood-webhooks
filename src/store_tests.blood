@@ -1,0 +1,91 @@
+namespace relay
+
+fn sample(id: str, body: str) -> Webhook {
+    make_webhook(move id.clone(), move "2026-12-26T00:00:00Z", move "/hooks/a", move "", move [], std.bytes.of_str(body).view_of())
+}
+
+fn delivery_for(id: str, dest: str, ok: bool) -> Delivery {
+    Delivery {
+        webhook_id: id.clone(),
+        destination: dest.clone(),
+        ok,
+        status: if ok { 200 } else { 503 },
+        attempts: if ok { 1 } else { 4 },
+        error: if ok { "" } else { "destination answered 503" },
+        finished_at: "2026-12-26T00:00:01Z",
+    }
+}
+
+test "an empty data directory lists nothing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("data")?
+        let l: Listing = list("data", 10)?
+        assert l.total == 0 && l.webhooks.is_empty()
+        assert count_webhooks("data")? == 0
+    }
+}
+
+test "the list is newest first, limited, and carries each webhook's deliveries" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("data")?
+        save_webhook("data", sample("wh_1", "{\"n\":1}"))?
+        save_webhook("data", sample("wh_2", "{\"n\":2}"))?
+        save_webhook("data", sample("wh_3", "{\"n\":3}"))?
+        save_delivery("data", delivery_for("wh_2", "http://a.test/x", true))?
+        save_delivery("data", delivery_for("wh_2", "http://b.test/y", false))?
+        save_delivery("data", delivery_for("wh_3", "http://a.test/x", true))?
+
+        let l: Listing = list("data", 2)?
+        assert l.total == 3
+        assert l.webhooks.len() == 2
+        assert l.webhooks[0].webhook.id == "wh_3"
+        assert l.webhooks[0].deliveries.len() == 1
+        assert l.webhooks[1].webhook.id == "wh_2"
+        assert l.webhooks[1].webhook.body == "{\"n\":2}"
+        assert l.webhooks[1].deliveries.len() == 2
+        assert l.webhooks[1].deliveries[1].ok == false
+        assert l.webhooks[1].deliveries[1].destination == "http://b.test/y"
+        assert count_webhooks("data")? == 3
+    }
+}
+
+test "a body that is not UTF-8 is stored as base64" {
+    let raw: Vec<u8> = [0xff, 0x00, 0x41]
+    let w: Webhook = make_webhook(move "wh_b", move "t", move "/", move "", move [], raw.view_of())
+    assert w.body_encoding == "base64"
+    assert w.body == "/wBB"
+    assert w.body_bytes == 3
+    let text: Webhook = sample("wh_t", "héllo")
+    assert text.body_encoding == "utf8" && text.body == "héllo" && text.body_bytes == 6
+}
+
+test "a damaged line is skipped instead of hiding the rest" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("data")?
+        save_webhook("data", sample("wh_1", "a"))?
+        append_line("data/webhooks.jsonl", "{\"id\":\"wh_cut")?
+        save_webhook("data", sample("wh_2", "b"))?
+        let l: Listing = list("data", 10)?
+        assert l.total == 2
+        assert l.webhooks[0].webhook.id == "wh_2" && l.webhooks[1].webhook.id == "wh_1"
+    }
+}
+
+test "stored records keep the time, path, query and headers" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("d")?
+        let w: Webhook = make_webhook(
+            move "wh_9",
+            move timestamp(1_798_317_408_968_000_000),
+            move "/stripe",
+            move "x=1",
+            move [Header { name: "Content-Type", value: "application/json" }],
+            std.bytes.of_str("{}").view_of(),
+        )
+        save_webhook("d", w)?
+        let back: Vec<Webhook> = load_webhooks("d")?
+        assert back.len() == 1
+        assert back[0] == w
+        assert back[0].received_at == "2026-12-26T20:36:48.968Z"
+    }
+}

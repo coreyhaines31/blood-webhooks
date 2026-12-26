@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the pinned Blood toolchain
+        id: pin
+        run: |
+          ver=$(sed -n 's/^ *toolchain: *"\([0-9.]*\)".*/\1/p' package.blood)
+          test -n "$ver" || { echo "no toolchain pin in package.blood" >&2; exit 1; }
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Install Blood ${{ steps.pin.outputs.version }}
+        run: |
+          ver='${{ steps.pin.outputs.version }}'
+          curl -fsSL -o /tmp/install.sh "https://raw.githubusercontent.com/anomalyco/blood/v$ver/tools/install/install.sh"
+          sh /tmp/install.sh --version "$ver"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check toolchain
+        run: |
+          blood --version
+          clang --version | head -1
+
+      - name: Fetch packages
+        run: blood pkg fetch
+
+      - name: Unit tests
+        run: blood test
+
+      - name: Check and lint
+        run: |
+          blood check
+          blood lint
+
+      - name: Build
+        run: blood build -o build/blood-webhooks
+
+      - name: End-to-end tests (local servers only)
+        run: python3 tests/e2e.py build/blood-webhooks

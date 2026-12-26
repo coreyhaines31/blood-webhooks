@@ -1,0 +1,108 @@
+/// Request header handling: reading the raw header lines of a request, deciding which values are
+/// safe to write to disk, and which headers to pass on to destinations.
+namespace relay
+
+/// One header as received, in the order it arrived.
+@derive(std.Json, Eq, Show)
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+/// What the store writes in place of a sensitive header's value.
+pub const REDACTED: str = "[redacted]"
+
+/// Header names whose values are credentials or session state. Matched case-insensitively.
+const SENSITIVE_NAMES: [str; 5] = ["cookie", "set-cookie", "x-api-key", "api-key", "apikey"]
+
+/// Parts of a header name that mark it as carrying a secret, such as `Authorization`,
+/// `X-Auth-Token`, `X-Hub-Signature-256` or `X-Client-Secret`.
+const SENSITIVE_PARTS: [str; 6] = ["auth", "token", "secret", "password", "signature", "session"]
+
+/// Hop-by-hop and framing headers that describe the incoming connection, not the webhook.
+/// The relay drops them when forwarding; the HTTP client sets its own.
+const HOP_BY_HOP: [str; 10] = [
+    "host",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "content-length",
+    "expect",
+]
+
+/// ASCII-lowercases `s`; header names are ASCII.
+pub fn lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(std.text.ascii_lower(s.byte(i)))
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Splits raw `Name: value` header lines (separated by CRLF or LF) into headers, trimming
+/// whitespace around values. Lines without a colon or with an empty name are skipped.
+pub fn parse_header_lines(text: str) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for line in text.split("\n") {
+        let trimmed: str = line.trim()
+        if trimmed.is_empty() { continue }
+        let pair: std.text.Pair = std.text.split_once(trimmed, ":") catch { std.NotFound {} => continue }
+        let name: str = pair.before.trim()
+        if name.is_empty() { continue }
+        out.push(Header { name, value: pair.after.trim() })
+    }
+    out
+}
+
+/// Every header of `req`, read from its receive buffer. Returns no headers when the header block
+/// is not valid UTF-8.
+pub fn request_headers(req: http.Request) -> Vec<Header> {
+    let span: std.bytes.Span = req.head.headers
+    let off: u64 = span.off.to_u64()
+    let end: u64 = off + span.len.to_u64()
+    if span.len == 0 || end > req.rx.len() { return [] }
+    let text: str = std.text.from_utf8_slice(req.rx.view_range(off, end)) catch { std.Malformed { .. } => return [] }
+    parse_header_lines(text)
+}
+
+/// Whether a header's value should be redacted before it is stored.
+pub fn is_sensitive(name: str) -> bool {
+    let n: str = lower(name)
+    for s in SENSITIVE_NAMES {
+        if n == s { return true }
+    }
+    for part in SENSITIVE_PARTS {
+        if n.contains(part) { return true }
+    }
+    false
+}
+
+/// The headers to store: every header, in order, with sensitive values replaced by `REDACTED`
+/// so a reader of the store can still see that the header was sent.
+pub fn safe_to_store(headers: [Header]) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for h in headers {
+        let value: str = if is_sensitive(h.name) { REDACTED } else { h.value.clone() }
+        out.push(Header { name: h.name.clone(), value })
+    }
+    out
+}
+
+/// The headers to send to destinations: every header except hop-by-hop and framing headers.
+/// Signature headers pass through unchanged so destinations can still verify the sender.
+pub fn forwardable(headers: [Header]) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for h in headers {
+        let n: str = lower(h.name)
+        let drop: bool = false
+        for hop in HOP_BY_HOP {
+            if n == hop { drop = true }
+        }
+        if !drop { out.push(h.clone()) }
+    }
+    out
+}

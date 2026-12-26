@@ -1,0 +1,128 @@
+/// blood-webhooks: a small webhook relay. It receives webhooks over HTTP, stores each one in a
+/// local JSON Lines file, forwards it to the configured destinations with a few retries, and
+/// lists what it stored.
+namespace relay
+
+pub const VERSION: str = "0.1.0"
+/// Webhooks waiting to be forwarded; when full, new webhooks are stored but answered `503`.
+pub const QUEUE_CAPACITY: u64 = 1024
+/// Largest webhook body the relay accepts.
+pub const MAX_BODY_BYTES: u64 = 1_048_576
+
+@derive(cli.Command)
+struct Cli {
+    @cli.Command(long: "port", help: "Port to listen on")
+    port: u16 = 8787,
+    @cli.Command(long: "listen-all", help: "Listen on every IPv4 address instead of 127.0.0.1 only")
+    listen_all: bool,
+    @cli.Command(long: "to", help: "Destination URL to forward each webhook to; repeat for more")
+    to: Vec<str>,
+    @cli.Command(long: "data-dir", help: "Directory for webhooks.jsonl and deliveries.jsonl")
+    data_dir: str = "relay-data",
+    @cli.Command(long: "token", env: "RELAY_TOKEN", help: "Bearer token required to list stored webhooks")
+    token: Option<str>,
+}
+
+/// Why a destination URL was refused, or `None` when it is usable.
+pub fn check_destination(url: str) -> Option<str> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return .Some("destination must start with http:// or https://: $url")
+    }
+    let rest: str = if url.starts_with("http://") { url[7..url.len()].clone() } else { url[8..url.len()].clone() }
+    if rest.is_empty() || rest.starts_with("/") {
+        return .Some("destination has no host: $url")
+    }
+    .None
+}
+
+fn serve_options() -> http.ServeOptions {
+    http.ServeOptions { config: http.Config { max_body: MAX_BODY_BYTES } }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Cli = cli.try_parse_env_as<Cli>("blood-webhooks", VERSION) catch {
+            usage => return cli.report(move usage),
+        }
+        for url in args.to {
+            if check_destination(url) is .Some(problem) {
+                std.sys.Stdio.eprintln("error: $problem")
+                return 2
+            }
+        }
+        if args.token is .Some(t) && t.is_empty() {
+            std.sys.Stdio.eprintln("error: --token / RELAY_TOKEN is set but empty")
+            return 2
+        }
+        let dir: str = args.data_dir.clone()
+        std.sys.Fs.make_dir_all(dir) catch {
+            err => {
+                std.sys.Stdio.eprintln("error: could not create data directory $dir: ${std.text.show(err)}")
+                return 1
+            },
+        }
+        let first_seq: u64 = (count_webhooks(dir) ?? 0) + 1
+        let addr: u32 = if args.listen_all { http.ANY_ADDR } else { http.LOOPBACK }
+        let host: str = if args.listen_all { "0.0.0.0" } else { "127.0.0.1" }
+        let listener: std.os.Fd = http.listen_on(addr, args.port) catch {
+            err => {
+                std.sys.Stdio.eprintln("error: could not listen on $host:${args.port}: ${std.text.show(err)}")
+                return 1
+            },
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term]) catch {
+            err => {
+                std.sys.Stdio.eprintln("error: could not watch for signals: ${std.text.show(err)}")
+                return 1
+            },
+        }
+        defer signals.close() ?? ()
+
+        say("blood-webhooks $VERSION listening on http://$host:${args.port}")
+        say("storing webhooks in $dir")
+        if args.to.is_empty() {
+            say("no destinations configured (--to URL); webhooks are stored only")
+        }
+        for url in args.to { say("forwarding to $url") }
+        if args.token is .None {
+            say("warning: no token set; anyone who can reach this port can list stored webhooks")
+        }
+
+        let ch: std.sync.Channel<Job> = std.sync.Channel.new<Job>(QUEUE_CAPACITY)
+        defer std.sync.Channel.release(move ch)
+        let sink: std.sync.Sink<Job> = ch.sink()
+        let settings: Settings = Settings { data_dir: dir.clone(), token: args.token.clone(), destinations: args.to.len() }
+        // Destinations are configured by the operator, and relaying to a local service over
+        // plain HTTP is a common use, so both are allowed.
+        let fetch: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        let failed: bool = provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(fetch), WebhookApp(move settings, move sink, first_seq) } {
+            scope {
+                let worker: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    run_worker(ch, dir, args.to.view_of())
+                }
+                let failed: bool = {
+                    defer ch.close()
+                    try {
+                        http.serve_on_signals(listener, signals, serve_options(), { _ => .Continue })?
+                        false
+                    } catch {
+                        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: the HTTP server failed"); true },
+                        err => { std.sys.Stdio.eprintln("error: invalid routes: ${std.text.show(err)}"); true },
+                    }
+                }
+                std.tasks.Task.join_ok(move worker)
+                // Forward anything still queued when the server stopped.
+                loop {
+                    match ch.try_recv() {
+                        .Ok(job) => { let _ = deliver(dir, args.to.view_of(), job) },
+                        .Err(_) => break,
+                    }
+                }
+                failed
+            }
+        }
+        say("stopped")
+        if failed { 1 } else { 0 }
+    }
+}

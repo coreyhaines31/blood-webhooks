@@ -1,0 +1,141 @@
+namespace relay
+
+fn settings(token: Option<str>, destinations: u64) -> Settings {
+    Settings { data_dir: "data", token: token.clone(), destinations }
+}
+
+fn body_text(r: http.Response) -> str {
+    std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
+}
+
+test "a posted webhook is stored, queued for forwarding and answered 202" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("data")?
+        std.sys.Clock.Test.advance(std.time.millis(1_798_317_408_968))
+        let ch: std.sync.Channel<Job> = std.sync.Channel.new<Job>(4)
+        defer std.sync.Channel.release(move ch)
+        provide { WebhookApp(move settings(.None, 2), move ch.sink(), 7) } {
+            let r: http.Response = http.call(
+                .Post,
+                "/github/push?delivery=9",
+                "Content-Type: application/json\r\nAuthorization: Bearer sender\r\nX-Hub-Signature-256: sha256=f00",
+                "{\"ref\":\"main\"}",
+            )
+            assert r.status == 202
+            assert body_text(r) == r#"{"id":"wh_1798317408968_7","stored":true,"forwarding_to":2}"#
+        }
+        let stored: Vec<Webhook> = load_webhooks("data")?
+        assert stored.len() == 1
+        let w: Webhook = stored[0].clone()
+        assert w.id == "wh_1798317408968_7"
+        assert w.received_at == "2026-12-26T20:36:48.968Z"
+        assert w.path == "/github/push" && w.query == "delivery=9"
+        assert w.body == "{\"ref\":\"main\"}" && w.body_encoding == "utf8"
+        assert find_header(w.headers, "content-type") == .Some("application/json")
+        assert find_header(w.headers, "authorization") == .Some(REDACTED)
+        assert find_header(w.headers, "x-hub-signature-256") == .Some(REDACTED)
+
+        let .Ok(job) = ch.try_recv() else { assert false; return }
+        assert job.id == w.id && job.path == "/github/push"
+        assert job.body == std.bytes.of_str("{\"ref\":\"main\"}")
+        assert find_header(job.headers, "authorization") == .Some("Bearer sender")
+        assert find_header(job.headers, "x-hub-signature-256") == .Some("sha256=f00")
+        assert find_header(job.headers, "host") is .None
+        assert find_header(job.headers, "content-length") is .None
+
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("received POST /github/push (14 bytes) as wh_1798317408968_7\n")
+    }
+}
+
+test "the root path also receives, and IDs count up" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("data")?
+        let ch: std.sync.Channel<Job> = std.sync.Channel.new<Job>(4)
+        defer std.sync.Channel.release(move ch)
+        provide { WebhookApp(move settings(.None, 1), move ch.sink(), 1) } {
+            assert http.call(.Post, "/", "", "a").status == 202
+            assert http.call(.Post, "/x/y/z", "", "b").status == 202
+        }
+        let stored: Vec<Webhook> = load_webhooks("data")?
+        assert stored.len() == 2
+        assert stored[0].id == "wh_0_1" && stored[0].path == "/"
+        assert stored[1].id == "wh_0_2" && stored[1].path == "/x/y/z"
+        assert ch.len() == 2
+    }
+}
+
+test "with no destinations a webhook is stored but not queued" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("data")?
+        let ch: std.sync.Channel<Job> = std.sync.Channel.new<Job>(4)
+        defer std.sync.Channel.release(move ch)
+        provide { WebhookApp(move settings(.None, 0), move ch.sink(), 1) } {
+            let r: http.Response = http.call(.Post, "/hook", "", "{}")
+            assert r.status == 202
+            assert body_text(r).contains("\"forwarding_to\":0")
+        }
+        assert load_webhooks("data")?.len() == 1
+        assert ch.len() == 0
+    }
+}
+
+test "a full forward queue answers 503 after storing the webhook" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("data")?
+        let ch: std.sync.Channel<Job> = std.sync.Channel.new<Job>(1)
+        defer std.sync.Channel.release(move ch)
+        provide { WebhookApp(move settings(.None, 1), move ch.sink(), 1) } {
+            assert http.call(.Post, "/a", "", "1").status == 202
+            assert http.call(.Post, "/a", "", "2").status == 503
+        }
+        assert load_webhooks("data")?.len() == 2
+        assert ch.len() == 1
+    }
+}
+
+test "listing needs the bearer token when one is set" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("data")?
+        let ch: std.sync.Channel<Job> = std.sync.Channel.new<Job>(4)
+        defer std.sync.Channel.release(move ch)
+        provide { WebhookApp(move settings(.Some("s3cret"), 0), move ch.sink(), 1) } {
+            assert http.call(.Post, "/one", "", "1").status == 202
+            assert http.call(.Post, "/two", "", "2").status == 202
+
+            let missing: http.Response = http.call(.Get, "/webhooks")
+            assert missing.status == 401
+            assert missing.header("WWW-Authenticate") == .Some("Bearer")
+            assert http.call(.Get, "/webhooks", "Authorization: Bearer wrong").status == 401
+            assert http.call(.Get, "/webhooks", "Authorization: Bearer s3cret-but-longer").status == 401
+
+            let ok: http.Response = http.call(.Get, "/webhooks?limit=1", "Authorization: Bearer s3cret")
+            assert ok.status == 200
+            let l: Listing = std.json.decode<Listing>(body_text(ok))?
+            assert l.total == 2 && l.webhooks.len() == 1
+            assert l.webhooks[0].webhook.path == "/two"
+        }
+    }
+}
+
+test "listing is open when no token is set" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("data")?
+        let ch: std.sync.Channel<Job> = std.sync.Channel.new<Job>(4)
+        defer std.sync.Channel.release(move ch)
+        provide { WebhookApp(move settings(.None, 0), move ch.sink(), 1) } {
+            assert http.call(.Get, "/webhooks").status == 200
+            assert http.call(.Get, "/healthz").status == 200
+            assert http.call(.Put, "/hook", "", "x").status == 405
+        }
+    }
+}
+
+test "the list limit defaults, clamps and ignores junk" {
+    assert list_limit("") == DEFAULT_LIST_LIMIT
+    assert list_limit("limit=5") == 5
+    assert list_limit("a=1&limit=7") == 7
+    assert list_limit("limit=0") == 1
+    assert list_limit("limit=100000") == MAX_LIST_LIMIT
+    assert list_limit("limit=lots") == DEFAULT_LIST_LIMIT
+}
