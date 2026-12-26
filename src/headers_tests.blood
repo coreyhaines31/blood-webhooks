@@ -1,0 +1,64 @@
+namespace relay
+
+/// The first header named `name` (case-insensitive), if present.
+fn find_header(headers: [Header], name: str) -> Option<str> {
+    let want: str = lower(name)
+    for h in headers {
+        if lower(h.name) == want { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+test "header lines split on the first colon and skip malformed lines" {
+    let hs: Vec<Header> = parse_header_lines("Host: a.test\r\nX-When: 10:30:00\r\nno colon here\r\n: empty-name\r\nContent-Type:  application/json  \r\n")
+    assert hs.len() == 3
+    assert hs[0] == Header { name: "Host", value: "a.test" }
+    assert hs[1] == Header { name: "X-When", value: "10:30:00" }
+    assert hs[2] == Header { name: "Content-Type", value: "application/json" }
+}
+
+test "credentials and signatures are redacted before storing, whatever their case" {
+    let hs: Vec<Header> = [
+        Header { name: "AUTHORIZATION", value: "Bearer abc" },
+        Header { name: "X-Hub-Signature-256", value: "sha256=f00" },
+        Header { name: "Stripe-Signature", value: "t=1,v1=f00" },
+        Header { name: "Cookie", value: "session=1" },
+        Header { name: "X-Api-Key", value: "k" },
+        Header { name: "X-Gitlab-Token", value: "t" },
+        Header { name: "Content-Type", value: "application/json" },
+        Header { name: "X-GitHub-Event", value: "push" },
+        Header { name: "Idempotency-Key", value: "idem-1" },
+    ]
+    let stored: Vec<Header> = safe_to_store(hs)
+    assert stored.len() == hs.len()
+    for i in 0..6u64 {
+        assert stored[i].name == hs[i].name && stored[i].value == REDACTED
+    }
+    assert stored[6].value == "application/json"
+    assert stored[7].value == "push"
+    assert stored[8].value == "idem-1"
+}
+
+test "forwarding drops connection headers but keeps auth and signatures" {
+    let hs: Vec<Header> = [
+        Header { name: "Host", value: "relay.test" },
+        Header { name: "Content-Length", value: "2" },
+        Header { name: "Transfer-Encoding", value: "chunked" },
+        Header { name: "Connection", value: "keep-alive" },
+        Header { name: "Expect", value: "100-continue" },
+        Header { name: "Authorization", value: "Bearer abc" },
+        Header { name: "X-Hub-Signature-256", value: "sha256=f00" },
+        Header { name: "Content-Type", value: "application/json" },
+    ]
+    let fwd: Vec<Header> = forwardable(hs)
+    assert fwd.len() == 3
+    assert fwd[0] == Header { name: "Authorization", value: "Bearer abc" }
+    assert fwd[1] == Header { name: "X-Hub-Signature-256", value: "sha256=f00" }
+    assert fwd[2].name == "Content-Type"
+}
+
+test "find_header ignores case" {
+    let hs: Vec<Header> = [Header { name: "Content-Type", value: "text/plain" }]
+    assert find_header(hs, "content-type") == .Some("text/plain")
+    assert find_header(hs, "x-missing") is .None
+}
