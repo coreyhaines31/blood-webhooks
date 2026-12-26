@@ -1,0 +1,168 @@
+/// The HTTP side of the relay: receives webhooks, stores them, queues them for forwarding, and
+/// lists what it has stored.
+namespace relay
+
+/// Default and largest page size for `GET /webhooks`.
+pub const DEFAULT_LIST_LIMIT: u64 = 50
+pub const MAX_LIST_LIMIT: u64 = 500
+
+const ROUTE_HEALTH: u32 = 0
+const ROUTE_LIST: u32 = 1
+const ROUTE_RECEIVE: u32 = 2
+const ROUTE_RECEIVE_ROOT: u32 = 3
+
+/// What the HTTP side needs to know.
+pub struct Settings {
+    /// Directory holding `webhooks.jsonl` and `deliveries.jsonl`.
+    pub data_dir: str,
+    /// When set, `GET /webhooks` requires `Authorization: Bearer <token>`.
+    pub token: Option<str>,
+    /// How many destinations are configured; with none, webhooks are stored but not queued.
+    pub destinations: u64,
+}
+
+/// The body of a `202 Accepted` answer to a received webhook.
+@derive(std.Json, Eq, Show)
+pub struct Accepted {
+    pub id: str,
+    pub stored: bool,
+    pub forwarding_to: u64,
+}
+
+/// The value of the `limit` query parameter, clamped to `1..=MAX_LIST_LIMIT`, or
+/// `DEFAULT_LIST_LIMIT` when it is missing or not a number.
+pub fn list_limit(query: str) -> u64 {
+    for part in query.split("&") {
+        let pair: std.text.Pair = std.text.split_once(part, "=") catch { std.NotFound {} => continue }
+        if pair.before != "limit" { continue }
+        let n: u64 = std.text.parse_u64(pair.after) ?? DEFAULT_LIST_LIMIT
+        return std.num.clamp(n, 1, MAX_LIST_LIMIT)
+    }
+    DEFAULT_LIST_LIMIT
+}
+
+/// Whether `req` may read the stored webhooks. With no token configured, anyone can; otherwise
+/// the request must carry the same bearer token, compared in constant time.
+pub fn authorized(req: http.Request, token: Option<str>) -> bool {
+    let .Some(want) = token else { return true }
+    let .Some(given) = req.bearer() else { return false }
+    std.crypto.ct_eq(std.bytes.of_str(given).view_of(), std.bytes.of_str(want).view_of())
+}
+
+/// A webhook ID: the receive time in milliseconds and a sequence number, so IDs sort by arrival
+/// and stay unique across restarts.
+pub fn webhook_id(now_ns: i64, seq: u64) -> str {
+    "wh_${now_ns / 1_000_000}_$seq"
+}
+
+fn hold_jobs(move s: std.sync.Sink<Job>) -> std.sync.Sink<Job> { s }
+
+fn release_jobs(move s: std.sync.Sink<Job>) {
+    std.sync.Sink.release(move s)
+}
+
+fn hold_settings(move s: Settings) -> Settings { s }
+
+fn new_counter(start: u64) -> std.sync.Shared<std.sync.Mutex<u64>> {
+    std.sync.Shared.new_mutex<u64>(start)
+}
+
+fn next_seq(counter: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex(counter, { mut n =>
+        let seq: u64 = n
+        n += 1
+        seq
+    })
+}
+
+/// The relay's HTTP application. Received webhooks go to `jobs`; the forwarding worker reads
+/// them from the other end. `first_seq` continues the ID sequence after a restart.
+pub layer WebhookApp(
+    move settings: Settings,
+    move jobs: std.sync.Sink<Job>,
+    first_seq: u64,
+): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let cfg: Settings = hold_settings(move settings)
+    let sink: std.sync.Sink<Job> = hold_jobs(move jobs)
+    defer release_jobs(move sink)
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = new_counter(first_seq)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", ROUTE_HEALTH)?
+        b.add(.Get, "/webhooks", ROUTE_LIST)?
+        b.add(.Post, "/*path", ROUTE_RECEIVE)?
+        b.add(.Post, "/", ROUTE_RECEIVE_ROOT)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id() {
+            ROUTE_HEALTH => http.Response.text(200, "ok\n"),
+            ROUTE_LIST => list_response(req, cfg),
+            _ => receive(req, cfg, sink, next_seq(counter)),
+        }
+    }
+}
+
+/// Answers `GET /webhooks`.
+pub fn list_response(req: http.Request, cfg: Settings) -> http.Response needs { std.sys.Fs, std.sys.Stdio } {
+    if !authorized(req, cfg.token) {
+        return http.Response.error_json(401, "unauthorized", "send Authorization: Bearer <token>")
+            .with_header("WWW-Authenticate", "Bearer")
+    }
+    let query: str = std.text.from_utf8_slice(req.query()) ?? ""
+    let listing: Listing = list(cfg.data_dir, list_limit(query)) catch {
+        std.sys.IoError { kind, path } => {
+            say("error: could not read $path: ${std.text.show(kind)}")
+            return http.Response.error_json(500, "store", "could not read the stored webhooks")
+        },
+        std.Malformed { .. } => {
+            say("error: a store file in ${cfg.data_dir} is not valid UTF-8")
+            return http.Response.error_json(500, "store", "could not read the stored webhooks")
+        },
+    }
+    http.Response.json(200, listing)
+}
+
+/// Answers a received webhook: stores it, then queues it for forwarding.
+pub fn receive(req: http.Request, cfg: Settings, sink: std.sync.Sink<Job>, seq: u64) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let path: str = std.text.from_utf8_slice(req.path()) catch {
+        std.Malformed { .. } => return http.Response.error_json(400, "bad_path", "the path is not valid UTF-8"),
+    }
+    let query: str = std.text.from_utf8_slice(req.query()) ?? ""
+    let headers: Vec<Header> = request_headers(req)
+    let body: [u8] = req.body_bytes()
+    let now: i64 = std.time.wall_ns()
+    let id: str = webhook_id(now, seq)
+    let record: Webhook = make_webhook(move id.clone(), move timestamp(now), move path.clone(), move query, move safe_to_store(headers), body)
+    save_webhook(cfg.data_dir, record) catch {
+        err => {
+            say("error: could not store webhook $id: ${std.text.show(err)}")
+            return http.Response.error_json(500, "store", "could not store the webhook")
+        },
+    }
+    say("received POST $path (${body.len()} bytes) as $id")
+    if cfg.destinations == 0 {
+        return http.Response.json(202, Accepted { id, stored: true, forwarding_to: 0 })
+    }
+    let job: Job = Job { id: id.clone(), path, headers: forwardable(headers), body: std.slice.to_vec(body) }
+    match sink.try_send(move job) {
+        .Ok(_) => http.Response.json(202, Accepted { id, stored: true, forwarding_to: cfg.destinations }),
+        .Err(_) => {
+            say("error: forward queue is full; stored $id but did not queue it")
+            http.Response.error_json(503, "busy", "stored, but the forward queue is full; retry later")
+        },
+    }
+}
+
+/// Forwards queued webhooks until the queue is closed and empty.
+pub fn run_worker(ch: std.sync.Channel<Job>, dir: str, destinations: [str])
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    loop {
+        let job: Job = ch.recv() catch { std.sync.ChannelClosed {} => break }
+        let _ = deliver(dir, destinations, job)
+    }
+}
