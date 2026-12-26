@@ -1,0 +1,139 @@
+/// Local storage: two append-only JSON Lines files in the data directory. `webhooks.jsonl` gets
+/// one line per received webhook; `deliveries.jsonl` gets one line per finished forward.
+namespace relay
+
+pub const WEBHOOKS_FILE: str = "webhooks.jsonl"
+pub const DELIVERIES_FILE: str = "deliveries.jsonl"
+
+/// One received webhook, as stored. `body` is the body text when it is valid UTF-8
+/// (`body_encoding: "utf8"`), otherwise standard base64 (`body_encoding: "base64"`).
+@derive(std.Json, Eq, Show)
+pub struct Webhook {
+    pub id: str,
+    pub received_at: str,
+    pub path: str,
+    pub query: str,
+    pub headers: Vec<Header>,
+    pub body: str,
+    pub body_encoding: str,
+    pub body_bytes: u64,
+}
+
+/// The outcome of forwarding one webhook to one destination, after any retries.
+@derive(std.Json, Eq, Show)
+pub struct Delivery {
+    pub webhook_id: str,
+    pub destination: str,
+    pub ok: bool,
+    /// The last HTTP status the destination answered, or `0` when it never answered.
+    pub status: u16,
+    pub attempts: u32,
+    /// Why the last attempt failed; empty when `ok`.
+    pub error: str,
+    pub finished_at: str,
+}
+
+/// A stored webhook with the deliveries recorded for it so far, as the list endpoint returns it.
+@derive(std.Json, Eq, Show)
+pub struct Listed {
+    pub webhook: Webhook,
+    pub deliveries: Vec<Delivery>,
+}
+
+/// The list endpoint's response body.
+@derive(std.Json, Eq, Show)
+pub struct Listing {
+    pub total: u64,
+    pub webhooks: Vec<Listed>,
+}
+
+/// Formats a wall-clock time in nanoseconds as RFC 3339 UTC.
+pub fn timestamp(ns: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns })
+}
+
+/// Builds the stored record for a webhook body, choosing the body encoding.
+pub fn make_webhook(
+    move id: str,
+    move received_at: str,
+    move path: str,
+    move query: str,
+    move headers: Vec<Header>,
+    body: [u8],
+) -> Webhook {
+    let (text, encoding): (str, str) = try {
+        (std.text.from_utf8_slice(body)?, "utf8")
+    } catch {
+        std.Malformed { .. } => (std.enc.base64_str(body, .Standard), "base64"),
+    }
+    Webhook { id, received_at, path, query, headers, body: text, body_encoding: encoding, body_bytes: body.len() }
+}
+
+/// Appends one JSON line to `path`, creating the file when it is missing. The line is written
+/// with a single `write` so concurrent appenders do not interleave within a line.
+pub fn append_line(path: str, json: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(json.len() + 1)
+    line.push_str(json)
+    line.push_byte('\n')
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, line.view_of())?
+}
+
+pub fn save_webhook(dir: str, w: Webhook) needs { std.sys.Fs } fails { std.sys.IoError } {
+    append_line(std.path.join(dir, WEBHOOKS_FILE), std.json.encode(w))?
+}
+
+pub fn save_delivery(dir: str, d: Delivery) needs { std.sys.Fs } fails { std.sys.IoError } {
+    append_line(std.path.join(dir, DELIVERIES_FILE), std.json.encode(d))?
+}
+
+/// The lines of `path`, or none when the file does not exist yet.
+fn read_lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? { return [] }
+    let text: str = std.sys.Fs.read_text(path)?
+    text.lines()
+}
+
+/// Every stored webhook, oldest first. A line that does not decode (for example one cut short by
+/// a crash) is skipped.
+pub fn load_webhooks(dir: str) -> Vec<Webhook> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<Webhook> = []
+    for line in read_lines(std.path.join(dir, WEBHOOKS_FILE))? {
+        if line.trim().is_empty() { continue }
+        let w: Webhook = std.json.decode<Webhook>(line) catch { std.json.Bad { .. } => continue }
+        out.push(w)
+    }
+    out
+}
+
+pub fn load_deliveries(dir: str) -> Vec<Delivery> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<Delivery> = []
+    for line in read_lines(std.path.join(dir, DELIVERIES_FILE))? {
+        if line.trim().is_empty() { continue }
+        let d: Delivery = std.json.decode<Delivery>(line) catch { std.json.Bad { .. } => continue }
+        out.push(d)
+    }
+    out
+}
+
+/// The newest `limit` webhooks, newest first, each with its deliveries.
+pub fn list(dir: str, limit: u64) -> Listing needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let all: Vec<Webhook> = load_webhooks(dir)?
+    let deliveries: Vec<Delivery> = load_deliveries(dir)?
+    let total: u64 = all.len()
+    let picked: Vec<Listed> = []
+    let i: u64 = total
+    while i > 0 && picked.len() < limit {
+        i -= 1
+        let w: Webhook = all[i].clone()
+        let mine: Vec<Delivery> = deliveries.filter { d => d.webhook_id == w.id }
+        picked.push(Listed { webhook: w, deliveries: mine })
+    }
+    Listing { total, webhooks: picked }
+}
+
+/// How many webhooks are stored; the relay continues its ID sequence from here on restart.
+pub fn count_webhooks(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    load_webhooks(dir)?.len()
+}
